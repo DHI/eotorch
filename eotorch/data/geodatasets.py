@@ -17,7 +17,6 @@ import rasterio as rst
 import torch
 from matplotlib import cm
 from pyproj import CRS
-from rasterio.plot import show
 from shapely import Polygon
 from shapely.geometry import box as shapely_box
 from torchgeo.datasets import (
@@ -29,7 +28,13 @@ from torchgeo.datasets.utils import GeoSlice, array_to_tensor
 
 from eotorch.bandindex import BAND_INDEX
 from eotorch.inference.inference_utils import prediction_to_numpy
-from eotorch.plot import label_map, plot_dataset_index, plot_numpy_array, plot_samples
+from eotorch.plot import (
+    label_map,
+    plot_dataset_index,
+    plot_numpy_array,
+    plot_samples,
+    stretch_rgb,
+)
 from eotorch.utils import _format_filepaths, is_nodata
 
 if TYPE_CHECKING:
@@ -303,11 +308,23 @@ class SamplePlotMixin:
     """Mixin class for datasets that can plot samples."""
 
     def plot_samples(
-        self, n: int = 3, patch_size: int = 256, show_filepaths: bool = False
+        self,
+        n: int = 3,
+        patch_size: int = 256,
+        show_filepaths: bool = False,
+        nodata: float | None = 0,
     ):
-        """Plot n random samples, leaving out samples without data."""
+        """Plot n random samples, leaving out samples without data.
+
+        See :func:`eotorch.plot.plot_samples`; ``nodata`` is the image value of pixels
+        without data (may be NaN, None to keep all samples), 0 by default.
+        """
         return plot_samples(
-            self, n=n, patch_size=patch_size, show_filepaths=show_filepaths
+            self,
+            n=n,
+            patch_size=patch_size,
+            show_filepaths=show_filepaths,
+            nodata=nodata,
         )
 
 
@@ -553,7 +570,29 @@ class CustomCacheRasterDataset(RasterDataset, SamplePlotMixin):
 
 
 class PlottableImageDataset(CustomCacheRasterDataset):
-    def plot(self, sample, ax=None, **kwargs):
+    def plot(
+        self,
+        sample,
+        ax=None,
+        image_nodata: float | None = 0,
+        percentiles: tuple[float, float] = (2, 98),
+        **kwargs,
+    ):
+        """Plot the RGB bands of a sample, and its prediction if it has one.
+
+        The bands are stretched between the given percentiles of their valid pixels, and
+        nodata pixels are transparent (see :func:`eotorch.plot.stretch_rgb`).
+
+        Args:
+            sample: Sample with an "image", and optionally a "prediction".
+            ax: Axes to plot on; two axes if the sample has a prediction.
+            image_nodata: Image value of pixels without data, may be NaN. None treats
+                every pixel as valid. Defaults to 0.
+            percentiles: Lower and upper percentile of the contrast stretch. Defaults
+                to (2, 98).
+            **kwargs: Passed on to ``imshow`` and to the plot of the prediction;
+                ``show_filepaths=True`` shows the files of the sample as title.
+        """
         predictions = sample.get("prediction")
 
         if ax is None:
@@ -574,13 +613,12 @@ class PlottableImageDataset(CustomCacheRasterDataset):
             formatted_paths = _format_filepaths(filepaths)
             image_ax.set_title(formatted_paths, fontsize=8, wrap=True)
 
-        show(
-            image.numpy(),
-            ax=image_ax,
-            adjust=True,
-            title="Image" if not show_filepaths else None,
+        image_ax.imshow(
+            stretch_rgb(image.numpy(), nodata=image_nodata, percentiles=percentiles),
             **kwargs,
         )
+        if not show_filepaths:
+            image_ax.set_title("Image")
         if predictions is not None:
             plot_numpy_array(
                 array=prediction_to_numpy(predictions),
@@ -855,11 +893,15 @@ class LabelledRasterDataset(IntersectionDataset, SamplePlotMixin):
         sample_without_prediction = {
             k: v for k, v in sample.items() if k != "prediction"
         }
+        # Arguments of the image plot only
+        image_kwargs = {
+            key: kwargs.pop(key) for key in ("image_nodata", "percentiles") if key in kwargs
+        }
         for i, dataset in enumerate(self.datasets):
-            if hasattr(dataset, "plot"):
-                dataset.plot(sample_without_prediction, ax=axes[i], **kwargs)
-            else:
+            if not hasattr(dataset, "plot"):
                 raise NotImplementedError("Dataset must be plottable")
+            extra = image_kwargs if isinstance(dataset, PlottableImageDataset) else {}
+            dataset.plot(sample_without_prediction, ax=axes[i], **kwargs, **extra)
 
         if predictions is not None:
             label_ds: PlottableLabelDataset = self.datasets[1]

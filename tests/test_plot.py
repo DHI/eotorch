@@ -299,3 +299,96 @@ def test_plot_numpy_array_masks_nan_as_nodata():
     norm = ax.get_images()[0].norm
     assert (norm.vmin, norm.vmax) == (2.0, 7.5)
     plt.close(fig)
+
+
+@pytest.mark.parametrize(
+    "fill, nodata, n_shown",
+    [
+        (0.0, 0, 0),  # default nodata: an all-zero image has no data
+        (0.0, None, 1),  # no nodata: zeros are valid image values
+        (7.0, 7.0, 0),
+        (7.0, 0, 1),
+        (np.nan, np.nan, 0),
+    ],
+)
+def test_plot_samples_skips_images_of_the_given_nodata(
+    tmp_path, monkeypatch, fill, nodata, n_shown
+):
+    from pathlib import Path
+
+    import rasterio as rst
+
+    from eotorch.data import get_regression_dataset
+
+    data = Path(__file__).parent / "data"
+    with rst.open(data / "image_0.tif") as src:
+        profile = {**src.profile, "dtype": "float32", "nodata": None}
+    image = tmp_path / "image.tif"
+    with rst.open(image, "w", **profile) as dst:
+        dst.write(np.full((profile["count"], profile["height"], profile["width"]), fill))
+    ds = get_regression_dataset(images_dir=image, all_image_bands=("red", "green", "blue"))
+    shown = []
+    monkeypatch.setattr(plt, "show", lambda: shown.append(plt.gcf()))
+
+    ds.plot_samples(n=1, patch_size=100, nodata=nodata)
+
+    assert len(shown) == n_shown
+    plt.close("all")
+
+
+def test_stretch_rgb_leaves_nodata_out_of_the_stretch():
+    from eotorch.plot import stretch_rgb
+
+    # Water-like DN values with a nodata border and one very bright pixel
+    image = np.tile(np.linspace(1000, 1600, 100), (3, 100, 1))
+    image[:, :, :10] = 0
+    image[:, 50, 50] = 10000
+
+    rgba = stretch_rgb(image, nodata=0, percentiles=(2, 98))
+
+    assert rgba.shape == (100, 100, 4)
+    # Nodata is transparent; the valid pixels use the full range despite the zeros
+    assert (rgba[:, :10, 3] == 0).all() and (rgba[:, 10:, 3] == 1).all()
+    valid = rgba[:, 10:, :3]
+    assert valid.min() == 0 and valid.max() == 1
+    # The bright pixel is clipped and doesn't compress the rest
+    assert np.median(valid) == pytest.approx(0.5, abs=0.05)
+
+
+def test_stretch_rgb_without_nodata_and_with_nan():
+    from eotorch.plot import stretch_rgb
+
+    image = np.zeros((3, 4, 4))
+    image[:, :, 2:] = 10
+    rgba = stretch_rgb(image, nodata=None, percentiles=(0, 100))
+    assert (rgba[..., 3] == 1).all()
+    assert (rgba[:, :2, :3] == 0).all() and (rgba[:, 2:, :3] == 1).all()
+
+    image[0, 0, 0] = np.nan
+    rgba = stretch_rgb(image, nodata=np.nan)
+    assert rgba[0, 0, 3] == 0 and np.isfinite(rgba).all()
+
+    # Only nodata: fully transparent, no errors
+    assert (stretch_rgb(np.zeros((3, 4, 4)))[..., 3] == 0).all()
+
+
+def test_labelled_dataset_plot_passes_image_arguments_to_the_image_only():
+    from pathlib import Path
+
+    from eotorch.data import get_regression_dataset
+
+    data = Path(__file__).parent / "data"
+    ds = get_regression_dataset(
+        images_dir=data / "image_0.tif",
+        labels_dir=data / "target_0.tif",
+        all_image_bands=("red", "green", "blue"),
+        nodata_value=-9999.0,
+    )
+    xmin, ymin, _, _ = ds.index.geometry.iloc[0].bounds
+    sample = ds[xmin : xmin + 32 * ds.res[0], ymin : ymin + 32 * ds.res[1]]
+
+    fig = ds.plot(sample, image_nodata=None, percentiles=(0, 100))
+
+    image = fig.axes[0].get_images()[0].get_array()
+    assert image.shape == (32, 32, 4)
+    plt.close("all")

@@ -409,6 +409,47 @@ def plot_class_raster(
     return ax  # Return the axes object used for plotting
 
 
+def stretch_rgb(
+    image: np.ndarray,
+    nodata: float | None = 0,
+    percentiles: tuple[float, float] = (2, 98),
+) -> np.ndarray:
+    """Stretch an image (bands, height, width) for display, leaving out nodata pixels.
+
+    Each band is stretched linearly between the given percentiles of its valid pixels
+    and clipped to [0, 1], so that nodata pixels and a few extreme pixels (e.g. clouds
+    or sun glint) don't compress the contrast of the rest. Pixels where all bands are
+    ``nodata``, or any band is NaN, are made transparent.
+
+    Args:
+        image: Image of shape (bands, height, width), usually its RGB bands. A single
+            band is shown in grey.
+        nodata: Value of pixels without data, may be NaN. None treats every pixel as
+            valid. Defaults to 0.
+        percentiles: Lower and upper percentile of the stretch. (0, 100) stretches
+            between the minimum and maximum. Defaults to (2, 98).
+
+    Returns:
+        RGBA image of shape (height, width, 4) with values in [0, 1], for imshow.
+    """
+    image = np.asarray(image, dtype="float64")
+    if image.ndim != 3:
+        raise ValueError(f"Expected an image of shape (bands, height, width), got {image.shape}.")
+    if len(image) == 1:
+        image = np.repeat(image, 3, axis=0)
+
+    valid = ~(utils.is_nodata(image, nodata).all(axis=0) | np.isnan(image).any(axis=0))
+    rgb = np.zeros((*image.shape[1:], len(image)))
+    for i, band in enumerate(image):
+        values = band[valid]
+        if not values.size:
+            continue
+        low, high = np.percentile(values, percentiles)
+        rgb[..., i] = np.clip((band - low) / (high - low if high > low else 1.0), 0, 1)
+    rgb = np.nan_to_num(rgb)
+    return np.dstack([rgb, valid.astype("float64")])
+
+
 def plot_numpy_array(
     array: np.ndarray,
     ax: plt.Axes = None,
@@ -600,8 +641,22 @@ def plot_samples(
     n: int = 3,
     patch_size: int = 256,
     show_filepaths: bool = False,
+    nodata: float | None = 0,
 ):
-    """Plot n random samples of a dataset, leaving out samples without data."""
+    """Plot n random samples of a dataset, leaving out samples without data.
+
+    A sample is left out if all its image pixels are ``nodata``, or all its labels are
+    the nodata value of the label dataset.
+
+    Args:
+        dataset: Dataset with a ``plot`` method, e.g. from get_segmentation_dataset.
+        n: Number of samples to plot.
+        patch_size: Size of the samples, in pixels.
+        show_filepaths: If True, show the files of each sample as its title.
+        nodata: Image value of pixels without data, may be NaN. These pixels are
+            shown transparent and left out of the contrast stretch. None keeps samples
+            whatever their image values. Defaults to 0.
+    """
     assert hasattr(dataset, "plot"), "Dataset must have a plot method"
     # The labels of a dataset of images and labels are in its second dataset
     label_ds = (
@@ -609,7 +664,7 @@ def plot_samples(
     )
 
     def is_empty(sample: dict) -> bool:
-        if "image" in sample and (sample["image"] == 0).all():
+        if "image" in sample and utils.is_nodata(sample["image"].numpy(), nodata).all():
             return True
         if "mask" in sample:
             labels = label_ds.values_as_in_files(sample["mask"])
@@ -642,7 +697,9 @@ def plot_samples(
         return
 
     for i, sample in enumerate(samples):
-        dataset.plot(sample, show_filepaths=show_filepaths)
+        # Only image plots take the image nodata value
+        image_kwargs = {"image_nodata": nodata} if "image" in sample else {}
+        dataset.plot(sample, show_filepaths=show_filepaths, **image_kwargs)
         if isinstance(dataset, IntersectionDataset):
             plt.suptitle(f"Sample {i + 1}")
         else:
