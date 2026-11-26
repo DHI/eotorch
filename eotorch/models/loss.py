@@ -108,6 +108,43 @@ class BoundaryDistanceLoss(nn.Module):
         return (probs * distance * valid).sum() / n_valid.clamp(min=1)
 
 
+class BetaGaussianNLLLoss(nn.Module):
+    """Gaussian negative log likelihood with each pixel weighted by its variance ** beta.
+
+    The β-NLL of Seitzer et al., "On the pitfalls of heteroscedastic uncertainty
+    estimation with probabilistic neural networks", ICLR 2022. With the plain Gaussian
+    NLL, the gradient of the mean is scaled by 1 / variance, so pixels that are fit
+    badly get a large variance and are then largely ignored, while the variance of the
+    pixels that are fit well keeps shrinking. Weighting the loss of each pixel by its
+    variance ** beta, without passing gradients through the weight, interpolates between
+    the Gaussian NLL (beta = 0) and a mean squared error for the mean (beta = 1). The
+    paper recommends beta = 0.5.
+
+    Args:
+        beta: Exponent of the variance weight, from 0 (Gaussian NLL) to 1.
+        eps: Lower limit of the variance, for stability. As in
+            :class:`torch.nn.GaussianNLLLoss`, the limit doesn't stop the gradient.
+    """
+
+    def __init__(self, beta: float = 0.5, eps: float = 1e-6):
+        super().__init__()
+        if not 0 <= beta <= 1:
+            raise ValueError(f"beta must be between 0 and 1, got {beta}.")
+        self.beta = beta
+        self.eps = eps
+
+    def forward(
+        self, input: torch.Tensor, target: torch.Tensor, var: torch.Tensor
+    ) -> torch.Tensor:
+        var = var.clone()
+        with torch.no_grad():
+            var.clamp_(min=self.eps)
+        loss = 0.5 * (torch.log(var) + (input - target) ** 2 / var)
+        if self.beta:
+            loss = loss * var.detach() ** self.beta
+        return loss.mean()
+
+
 class CombinedLoss(nn.Module):
     """Weighted sum of losses, e.g. ``weights={"ce": 0.5, "dice": 0.5, "boundary": 0.3}``.
 

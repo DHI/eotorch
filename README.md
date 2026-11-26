@@ -344,15 +344,33 @@ ds = get_regression_dataset(images_dir=..., labels_dir=..., nodata_value=-9999, 
 task = RegressionTask(in_channels=6, model="unet", loss="huber")
 ```
 
-The regression losses are `"mse"`, `"mae"`, `"huber"`, `"smoothl1"` and `"gaussian_nll"`. With `"gaussian_nll"`, the model also predicts a variance per pixel, i.e. how uncertain each prediction is, and `predict_on_tif_file()` writes the variances as extra bands after the predicted values. The model then has to return a `(mean, variance)` tuple, which `"xception"` does automatically:
+The regression losses are `"mse"`, `"mae"`, `"huber"`, `"smoothl1"`, `"gaussian_nll"` and `"beta_nll"`.
+
+**Losses with a variance.** With `"gaussian_nll"` or `"beta_nll"`, the model also predicts a variance per pixel, i.e. how uncertain each prediction is. `predict_on_tif_file()` writes the variances as extra bands after the predicted values. The model has to return a `(mean, variance)` tuple, which `"xception"` does automatically.
+- **`"beta_nll"`** is the β-NLL of Seitzer et al. (ICLR 2022): the Gaussian NLL of each pixel weighted by its variance ** β (`loss_kwargs={"beta": 0.5}` by default). With the plain NLL, badly fit pixels get a large variance and are then largely ignored, while the variance of the training pixels keeps shrinking.
+- **Logged metrics:** these losses also log the Gaussian NLL (`val_nll`) and `val_variance_ratio`, the mean of (target − mean)² / variance. The ratio is about 1 for calibrated variances and above 1 for over-confident ones.
+- **Learning-rate scheduler:** the default `ReduceLROnPlateau` monitors `val_loss`, which also depends on the variance. To lower the learning rate on the error of the mean instead, monitor `val_RMSE`:
 
 ```python
 task = RegressionTask(
     in_channels=12,
     model="xception",
-    loss="gaussian_nll",
+    loss="beta_nll",
+    loss_kwargs={"beta": 0.5},
     model_kwargs={"num_sepconv_filters": 256, "long_skip": True},
+    lr_scheduler={"type": "ReduceLROnPlateau", "monitor": "val_RMSE", "patience": 10, "factor": 0.2, "min_lr": 1e-6},
 )
+```
+
+**Calibrating the variance.** Networks trained this way usually predict too small variances on new data. After training, `calibrate_variance()` fits the factor by which all variances are multiplied (σ scaling, Laves et al. 2020).
+- **How it is fitted:** it uses the validation data of the data module, and the factor is `val_variance_ratio`.
+- **Where it applies:** the factor is saved with the checkpoints written afterwards, and `predict_on_tif_file()` applies it.
+- **After fine-tuning:** calibrate again.
+
+```python
+task = RegressionTask.load_from_checkpoint(best_checkpoint, weights_only=False)
+factor = task.calibrate_variance(trainer, datamodule=datamodule)
+trainer.save_checkpoint("calibrated.ckpt", weights_only=True)
 ```
 
 ### 5. Inference with `predict_on_tif_file()`

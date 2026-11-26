@@ -15,18 +15,24 @@ from torchgeo.datasets.utils import array_to_tensor
 from torchgeo.models import FCN, get_weight
 from torchgeo.tasks import PixelwiseRegression, SemanticSegmentation
 from torchgeo.tasks import utils as torchgeo_task_utils
-from torchmetrics import Accuracy, F1Score, JaccardIndex, MetricCollection
+from torchmetrics import Accuracy, F1Score, JaccardIndex, MeanMetric, MetricCollection
 from torchmetrics.wrappers import ClasswiseWrapper
 from torchvision.models._api import WeightsEnum
 
 from eotorch.data.datamodules import normalize_image
 from eotorch.models import MODEL_MAPPING
-from eotorch.models.loss import segmentation_loss
+from eotorch.models.loss import BetaGaussianNLLLoss, segmentation_loss
 from eotorch.models.xception import XceptionSDB
 from eotorch.utils import get_init_args
 
 if TYPE_CHECKING:
+    import lightning as L
+    from lightning.pytorch import LightningDataModule
     from matplotlib.figure import Figure
+    from torch.utils.data import DataLoader
+
+#: Losses for which the model predicts a variance along with the mean
+VARIANCE_LOSSES = ("gaussian_nll", "beta_nll")
 
 
 def create_model(
@@ -518,6 +524,10 @@ class SegmentationTask(_TaskMixin, SemanticSegmentation):
 
 
 class RegressionTask(_TaskMixin, PixelwiseRegression):
+    #: Factor by which the predicted variances are multiplied at inference, see
+    #: :meth:`calibrate_variance`. Saved in and restored from checkpoints.
+    variance_scale: float = 1.0
+
     def __init__(
         self,
         in_channels: int,
@@ -533,6 +543,7 @@ class RegressionTask(_TaskMixin, PixelwiseRegression):
         model_kwargs: dict[str, Any] | None = None,
         lr_scheduler: dict[str, Any] | None = None,
         output_names: list[str] | None = None,
+        loss_kwargs: dict[str, Any] | None = None,
     ):
         """
         Pixelwise regression, based on TorchGeo's PixelwiseRegression task.
@@ -541,12 +552,21 @@ class RegressionTask(_TaskMixin, PixelwiseRegression):
         sparse labels. Regression datasets of eotorch read pixels without a target
         as NaN.
 
-        With ``loss="gaussian_nll"``, the model predicts a variance (uncertainty) per
-        pixel along with the mean, and is trained with the Gaussian negative log
-        likelihood (:class:`torch.nn.GaussianNLLLoss`). The model must then return a
-        ``(mean, variance, ...)`` tuple; "xception" is set to do so automatically
-        (``returns="variances_exp"``) unless ``returns`` is given in ``model_kwargs``.
-        The metrics are computed on the mean.
+        With ``loss="gaussian_nll"`` or ``loss="beta_nll"``, the model predicts a
+        variance (uncertainty) per pixel along with the mean. "gaussian_nll" is the
+        Gaussian negative log likelihood (:class:`torch.nn.GaussianNLLLoss`), and
+        "beta_nll" weights it per pixel by the predicted variance ** beta
+        (:class:`eotorch.models.loss.BetaGaussianNLLLoss`, beta = 0.5 by default), which
+        keeps badly fit pixels from being ignored and the variances from collapsing.
+        The model must return a ``(mean, variance, ...)`` tuple; "xception" is set to do
+        so automatically (``returns="variances_exp"``) unless ``returns`` is given in
+        ``model_kwargs``.
+
+        The metrics are computed on the mean. Models with a variance also log the
+        Gaussian NLL (``<stage>_nll``) and the mean of (target - mean)² / variance
+        (``<stage>_variance_ratio``): about 1 if the variances are calibrated, above 1
+        if they are too small. :meth:`calibrate_variance` corrects the variances by this
+        factor after training.
 
         Args:
             in_channels: Number of input channels.
@@ -555,13 +575,19 @@ class RegressionTask(_TaskMixin, PixelwiseRegression):
             backbone: Encoder of smp models.
             weights: Initial weights, see :func:`create_model`.
             num_filters: Number of filters for models with that parameter.
-            loss: One of "mse", "mae", "huber", "smoothl1" or "gaussian_nll".
+            loss: One of "mse", "mae", "huber", "smoothl1", "gaussian_nll" or
+                "beta_nll".
             lr: Learning rate.
             freeze_backbone: Whether to freeze the encoder of the model.
             freeze_decoder: Whether to freeze the decoder of the model.
             model_kwargs: Additional keyword arguments for the model.
             lr_scheduler: Learning rate scheduler configuration, see SegmentationTask.
+                E.g. ``{"type": "ReduceLROnPlateau", "monitor": "val_RMSE",
+                "patience": 10, "factor": 0.2, "min_lr": 1e-6}`` to lower the learning
+                rate when the error of the mean stops improving, instead of the loss.
             output_names: Names of the outputs, used for the metrics if num_outputs > 1.
+            loss_kwargs: Keyword arguments for the loss, e.g. ``{"beta": 0.5}`` for
+                "beta_nll".
         """
         self.weights = weights
         self.num_outputs = num_outputs
@@ -582,7 +608,7 @@ class RegressionTask(_TaskMixin, PixelwiseRegression):
     @property
     def predicts_variance(self) -> bool:
         """Whether the model predicts a variance along with the mean."""
-        return self.hparams["loss"] == "gaussian_nll"
+        return self.hparams["loss"] in VARIANCE_LOSSES
 
     def _model_kwargs(self) -> dict[str, Any]:
         kwargs = super()._model_kwargs()
@@ -603,10 +629,21 @@ class RegressionTask(_TaskMixin, PixelwiseRegression):
             "huber": nn.HuberLoss,
             "smoothl1": nn.SmoothL1Loss,
             "gaussian_nll": nn.GaussianNLLLoss,
+            "beta_nll": BetaGaussianNLLLoss,
         }
         if self.hparams["loss"] not in losses:
             raise ValueError(f"Unknown loss: {self.hparams['loss']}")
-        self.criterion = losses[self.hparams["loss"]]()
+        # Checkpoints from before loss_kwargs don't have it
+        loss_kwargs = self.hparams.get("loss_kwargs") or {}
+        self.criterion = losses[self.hparams["loss"]](**loss_kwargs)
+
+    def configure_metrics(self) -> None:
+        super().configure_metrics()
+        # Mean of (target - mean)² / variance over the labelled pixels, for models
+        # with a variance
+        self.train_variance_ratio = MeanMetric()
+        self.val_variance_ratio = MeanMetric()
+        self.test_variance_ratio = MeanMetric()
 
     def _split_output(
         self, output: Tensor | tuple[Tensor, ...]
@@ -618,7 +655,8 @@ class RegressionTask(_TaskMixin, PixelwiseRegression):
             return output, None
         if not isinstance(output, (tuple, list)) or len(output) < 2:
             raise ValueError(
-                'loss="gaussian_nll" requires a model that returns (mean, variance), '
+                f'loss="{self.hparams["loss"]}" requires a model that returns '
+                "(mean, variance), "
                 f"but {type(self.model).__name__} returned a single tensor."
             )
         return output[0], output[1]
@@ -646,6 +684,7 @@ class RegressionTask(_TaskMixin, PixelwiseRegression):
         else:
             variance, _ = self._valid_pixels(variance_map, y)
             loss = self.criterion(y_hat, y_valid.float(), variance)
+            self._log_variance_metrics(stage, y_hat, y_valid, variance, x.shape[0])
         self.log(
             f"{stage}_loss",
             loss,
@@ -655,6 +694,84 @@ class RegressionTask(_TaskMixin, PixelwiseRegression):
         )
         getattr(self, f"{stage}_metrics").update(y_hat, y_valid)
         return loss, x, y, y_hat_map
+
+    def _log_variance_metrics(
+        self, stage: str, y_hat: Tensor, y: Tensor, variance: Tensor, batch_size: int
+    ) -> None:
+        """Log the Gaussian NLL and the variance ratio of the labelled pixels."""
+        y_hat, y = y_hat.detach().float(), y.float()
+        variance = variance.detach().float().clamp(min=1e-6)
+        nll = nn.functional.gaussian_nll_loss(y_hat, y, variance)
+        self.log(
+            f"{stage}_nll", nll, batch_size=batch_size, on_step=False, on_epoch=True
+        )
+        ratio = getattr(self, f"{stage}_variance_ratio")
+        # Averaged over all labelled pixels of the epoch, not per batch
+        ratio.update((y_hat - y) ** 2 / variance)
+        self.log(
+            f"{stage}_variance_ratio",
+            ratio,
+            batch_size=batch_size,
+            on_step=False,
+            on_epoch=True,
+        )
+
+    def calibrate_variance(
+        self,
+        trainer: L.Trainer,
+        datamodule: LightningDataModule | None = None,
+        dataloaders: DataLoader | None = None,
+    ) -> float:
+        """Fit the factor by which the predicted variances are multiplied at inference.
+
+        Networks trained with a Gaussian NLL tend to predict too small variances on new
+        data, as they fit the training data better than they generalize. σ scaling
+        (Laves et al., "Well-calibrated regression uncertainty in medical imaging with
+        deep learning", MIDL 2020) multiplies all variances by the single factor that
+        minimizes the Gaussian NLL on held-out data: the mean of
+        (target - mean)² / variance over its labelled pixels. The predicted means don't
+        change.
+
+        Runs ``trainer.validate`` on the validation data of ``datamodule`` (or on
+        ``dataloaders``) and sets :attr:`variance_scale`. The factor is applied by
+        :meth:`predict_value` and :meth:`predict_on_tif_file`, and saved with the
+        checkpoints written afterwards, e.g. with
+        ``trainer.save_checkpoint(path, weights_only=True)``. Training and validation
+        metrics always use the uncalibrated variances. Calibrate again after
+        fine-tuning the model.
+
+        Args:
+            trainer: Trainer to run the validation with.
+            datamodule: Data module whose validation data is used. Pass it rather than
+                only its dataloaders, as it also normalizes the images.
+            dataloaders: Dataloaders to use instead of those of a data module.
+
+        Returns:
+            The variance factor (σ is multiplied by its square root).
+        """
+        if not self.predicts_variance:
+            raise ValueError(
+                f'The model doesn\'t predict a variance (loss="{self.hparams["loss"]}").'
+            )
+        results = trainer.validate(
+            self, datamodule=datamodule, dataloaders=dataloaders, verbose=False
+        )
+        # Several dataloaders get a "/dataloader_idx_<i>" suffix; use the first one
+        ratio = next(
+            value
+            for key, value in results[0].items()
+            if key.startswith("val_variance_ratio")
+        )
+        self.variance_scale = float(ratio)
+        return self.variance_scale
+
+    def on_save_checkpoint(self, checkpoint: dict[str, Any]) -> None:
+        super().on_save_checkpoint(checkpoint)
+        checkpoint["variance_scale"] = self.variance_scale
+
+    def on_load_checkpoint(self, checkpoint: dict[str, Any]) -> None:
+        super().on_load_checkpoint(checkpoint)
+        self.variance_scale = float(checkpoint.get("variance_scale", 1.0))
 
     def training_step(
         self, batch: Any, batch_idx: int, dataloader_idx: int = 0
@@ -676,12 +793,12 @@ class RegressionTask(_TaskMixin, PixelwiseRegression):
     def predict_value(self, batch: Tensor | np.ndarray) -> np.ndarray:
         """Predicted values (B, num_outputs, H, W) for a batch of images.
 
-        With ``loss="gaussian_nll"``, the predicted variances follow the values:
-        (B, 2 * num_outputs, H, W).
+        For models with a variance, the predicted variances follow the values:
+        (B, 2 * num_outputs, H, W). They are multiplied by :attr:`variance_scale`.
         """
         mean, variance = self._split_output(self(self._prepare_input(batch)))
         if variance is not None:
-            mean = torch.cat([mean, variance], dim=1)
+            mean = torch.cat([mean, variance * self.variance_scale], dim=1)
         return mean.float().cpu().numpy()
 
     def _inference_settings(self, dataset_args: dict[str, Any]) -> dict[str, Any]:

@@ -15,6 +15,7 @@ from eotorch.data import (
     get_regression_dataset,
     get_segmentation_dataset,
 )
+from eotorch.models.loss import BetaGaussianNLLLoss
 
 TEST_DATA = Path(__file__).parent / "data"
 NODATA = -9999.0
@@ -256,6 +257,124 @@ def test_gaussian_nll_fit_and_predict_writes_variances(tmp_path):
         values, variances = src.read()
     assert np.isfinite(values).all()
     assert np.isfinite(variances).all() and (variances > 0).all()
+
+
+def test_beta_nll_weights_the_gaussian_nll_by_the_variance():
+    mean = torch.randn(50)
+    target = torch.randn(50)
+    variance = torch.rand(50) + 0.1
+
+    plain = BetaGaussianNLLLoss(beta=0)(mean, target, variance)
+    expected = torch.nn.functional.gaussian_nll_loss(mean, target, variance)
+    torch.testing.assert_close(plain, expected)
+
+    weighted = BetaGaussianNLLLoss(beta=0.5)(mean, target, variance)
+    nll = 0.5 * (variance.log() + (mean - target) ** 2 / variance)
+    torch.testing.assert_close(weighted, (nll * variance.sqrt()).mean())
+
+    with pytest.raises(ValueError, match="beta"):
+        BetaGaussianNLLLoss(beta=2)
+
+
+def test_beta_nll_with_beta_1_gives_the_mean_a_squared_error_gradient():
+    mean = torch.randn(20, requires_grad=True)
+    target = torch.randn(20)
+    variance = (torch.rand(20) + 0.1).requires_grad_()
+
+    BetaGaussianNLLLoss(beta=1)(mean, target, variance).backward()
+    # The gradient of the mean doesn't depend on the variance, as for 0.5 * MSE
+    torch.testing.assert_close(mean.grad, (mean - target).detach() / 20)
+    # The variance weight passes no gradient: d/dv of 0.5 * (log v + e²/v) * v
+    error = (mean - target).detach() ** 2
+    expected = 0.5 * (1 / variance - error / variance**2) * variance / 20
+    torch.testing.assert_close(variance.grad, expected.detach())
+
+
+def test_beta_nll_task_predicts_variance():
+    task = RegressionTask(
+        in_channels=3,
+        model="xception",
+        loss="beta_nll",
+        loss_kwargs={"beta": 0.25},
+        model_kwargs=SMALL_XCEPTION,
+    )
+    assert task.predicts_variance and task.model.returns == "variances_exp"
+    assert task.criterion.beta == 0.25
+    x = torch.randn(2, 3, 16, 16)
+    y = torch.full((2, 1, 16, 16), torch.nan)
+    y[:, :, :8] = 1.0
+
+    loss = task.training_step({"image": x, "mask": y}, 0)
+    mean, variance = task(x)
+    expected = BetaGaussianNLLLoss(beta=0.25)(
+        mean[:, :, :8], y[:, :, :8], variance[:, :, :8]
+    )
+    torch.testing.assert_close(loss, expected)
+
+    # The variance ratio is averaged over the labelled pixels
+    ratio = ((mean[:, :, :8] - 1.0) ** 2 / variance[:, :, :8]).mean()
+    torch.testing.assert_close(task.train_variance_ratio.compute(), ratio.detach())
+
+
+def test_calibrate_variance_scales_the_predicted_variances(tmp_path):
+    dataset = get_regression_dataset(
+        images_dir=TEST_DATA,
+        labels_dir=TEST_DATA,
+        image_glob="image_*.tif",
+        label_glob="target_*.tif",
+        all_image_bands=("red", "green", "blue"),
+        cache_size=0,
+    )
+    task = RegressionTask(
+        in_channels=3, model="xception", loss="beta_nll", model_kwargs=SMALL_XCEPTION
+    )
+    datamodule = RasterDataModule(
+        train_dataset=dataset, val_dataset=dataset, batch_size=2, patch_size=32
+    )
+    trainer = L.Trainer(
+        max_epochs=1,
+        limit_train_batches=2,
+        limit_val_batches=2,
+        logger=False,
+        enable_checkpointing=False,
+        enable_progress_bar=False,
+        default_root_dir=tmp_path,
+    )
+    trainer.fit(task, datamodule=datamodule)
+    assert "val_variance_ratio" in trainer.logged_metrics
+    assert "val_nll" in trainer.logged_metrics
+    trainer.save_checkpoint(tmp_path / "raw.ckpt")
+
+    factor = task.calibrate_variance(trainer, datamodule=datamodule)
+    assert np.isfinite(factor) and factor > 0
+    assert factor == pytest.approx(float(trainer.logged_metrics["val_variance_ratio"]))
+    trainer.save_checkpoint(tmp_path / "calibrated.ckpt", weights_only=True)
+
+    reloaded = RegressionTask.load_from_checkpoint(
+        tmp_path / "calibrated.ckpt", weights_only=False
+    )
+    assert reloaded.variance_scale == pytest.approx(factor)
+    # Checkpoints without a factor, e.g. from before calibration, use 1
+    checkpoint = torch.load(tmp_path / "raw.ckpt", weights_only=False)
+    del checkpoint["variance_scale"]
+    torch.save(checkpoint, tmp_path / "old.ckpt")
+    old = RegressionTask.load_from_checkpoint(tmp_path / "old.ckpt", weights_only=False)
+    assert old.variance_scale == 1.0
+
+    predictions = {}
+    for name in ("old", "calibrated"):
+        out = RegressionTask.predict_on_tif_file(
+            TEST_DATA / "image_0.tif",
+            tmp_path / f"{name}.ckpt",
+            out_file_path=tmp_path / f"{name}.tif",
+            progress_bar=False,
+        )
+        with rst.open(out) as src:
+            predictions[name] = src.read()
+    np.testing.assert_allclose(predictions["calibrated"][0], predictions["old"][0])
+    np.testing.assert_allclose(
+        predictions["calibrated"][1], predictions["old"][1] * factor, rtol=1e-5
+    )
 
 
 def test_segmentation_skips_unlabelled_patches():
