@@ -6,7 +6,6 @@ from typing import Any
 import torch
 from torch import Tensor
 from torch.utils.data import DataLoader
-from torchgeo import samplers
 from torchgeo.datamodules import GeoDataModule
 from torchgeo.datasets import (
     GeoDataset,
@@ -20,6 +19,8 @@ from eotorch.data.geodatasets import (
     PlottableClassificationDataset,
 )
 from eotorch.data.samplers import (
+    DatedGriddedPatchSampler,
+    DatedRandomPatchSampler,
     FileSampler,
     FileSampling,
     GridSampling,
@@ -150,7 +151,9 @@ class RasterDataModule(GeoDataModule):
                   applies to all splits.
                 Without FileSampling, validation and test patches are taken from a
                 grid without overlap, and prediction patches from a grid with half
-                overlap.
+                overlap. Grid and random patches are read from one date at a time:
+                files of the same area with different dates (from the date in their
+                names) are sampled separately rather than merged into each patch.
             mean: Mean of each image band. If given together with std, images are
                 normalized on the fly as (image - mean) / std, which is also applied when
                 predicting with the trained model. See
@@ -285,12 +288,12 @@ class RasterDataModule(GeoDataModule):
         if isinstance(sampling, FileSampling):
             return self._file_sampler(self.train_dataset, shuffle=True)
         if isinstance(sampling, GridSampling):
-            return samplers.GriddedPatchSampler(
+            return DatedGriddedPatchSampler(
                 self.train_dataset,
                 size=self.patch_size,
                 stride=self._stride(sampling.overlap),
             )
-        return samplers.RandomPatchSampler(
+        return DatedRandomPatchSampler(
             self.train_dataset,
             size=self.patch_size,
             length=sampling.samples_per_epoch,
@@ -304,7 +307,7 @@ class RasterDataModule(GeoDataModule):
     def _eval_sampler(self, dataset: GeoDataset, overlap: float = 0.0):
         if isinstance(self.sampling, FileSampling):
             return self._file_sampler(dataset)
-        return samplers.GriddedPatchSampler(
+        return DatedGriddedPatchSampler(
             dataset, size=self.patch_size, stride=self._stride(overlap)
         )
 
